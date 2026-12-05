@@ -21,6 +21,7 @@ from reportlab.lib import colors
 from reportlab.lib.utils import ImageReader
 import os, io, urllib.request
 from datetime import datetime
+from image_compress import compress_image
 
 W, H = A4
 M  = 44          # outer margin — generous breathing room
@@ -141,8 +142,17 @@ def draw_wrapped_text(c, x, y, value, max_width, size=9, color=C_TEXT_PRI, bold=
         txt(c, x, y - (idx * line_gap), line, size=size, color=color, bold=bold)
     return y - ((len(lines) - 1) * line_gap), len(lines)
 
+PDF_IMAGE_MAX_SIDE = 1200          # the photo box is about 3.3 in wide, so this is well above print sharpness
+PDF_IMAGE_KEEP_BYTES = 150 * 1024  # files this small (the fallback artwork) go in untouched
+
 def draw_cover_image(c, img_bytes, x, y, w, h, radius=6, mode="cover"):
     """Draw an image covering the box with rounded corners."""
+    # Shrink here too, so photos attached before upload compression existed also give small PDFs.
+    if len(img_bytes) > PDF_IMAGE_KEEP_BYTES:
+        try:
+            img_bytes = compress_image(img_bytes, PDF_IMAGE_MAX_SIDE)
+        except Exception as exc:
+            print(f"[hotel_pdf] Could not compress hotel image: {exc}")
     try:
         img = ImageReader(io.BytesIO(img_bytes))
         iw, ih = img.getSize()

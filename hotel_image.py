@@ -21,6 +21,8 @@ import uuid
 import requests
 from dotenv import load_dotenv
 
+from image_compress import compress_image
+
 load_dotenv()
 
 GOOGLE_PLACES_API_KEY = os.getenv("GOOGLE_PLACES_API_KEY", "")
@@ -28,6 +30,7 @@ UPLOAD_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "upload
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "webp", "gif"}
+UPLOAD_MAX_SIDE = 1600  # sharp enough for the full-width photo on the booking page
 
 
 def _allowed_file(filename: str) -> bool:
@@ -125,11 +128,16 @@ class HotelImageService:
                 f"File type not allowed. Allowed: {', '.join(ALLOWED_EXTENSIONS)}"
             )
 
-        ext = file_storage.filename.rsplit(".", 1)[1].lower()
-        safe_name = f"{uuid.uuid4().hex}.{ext}"
+        try:
+            data = compress_image(file_storage.read(), UPLOAD_MAX_SIDE)
+        except Exception as exc:
+            raise ValueError("Could not read that image. Please try another photo.") from exc
+
+        safe_name = f"{uuid.uuid4().hex}.jpg"
         save_path = os.path.join(UPLOAD_FOLDER, safe_name)
 
-        file_storage.save(save_path)
+        with open(save_path, "wb") as f:
+            f.write(data)
         return f"/uploads/hotel_images/{safe_name}"
 
     @staticmethod
