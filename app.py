@@ -5193,6 +5193,27 @@ def dismiss_pnr_group(pnr):
     return jsonify({"message": f"Dismissed PNR {normalized_pnr}."})
 
 
+@app.route("/api/tickets/pnr-groups/dismiss", methods=["POST"])
+@login_required
+def dismiss_pnr_groups():
+    """Dismiss many merge requests with one commit and one dashboard event."""
+    org_id = session.get("organization_id")
+    count = 0
+    for group in (request.get_json() or {}).get("groups") or []:
+        pnr = str(group.get("pnr") or "").strip().upper()
+        ticket_ids = [i for i in (group.get("ticket_ids") or []) if i]
+        if not pnr or not ticket_ids:
+            continue
+        db.session.merge(PnrMergeDismissal(
+            id=f"{org_id}:{pnr}", organization_id=org_id, ticket_ids=",".join(sorted(ticket_ids))))
+        count += 1
+    if not count:
+        return jsonify({"error": "Nothing to dismiss."}), 400
+    db.session.commit()
+    _publish_ticket_dashboard_event(session["user_id"], event_type="booking_group_dismissed")
+    return jsonify({"count": count})
+
+
 @app.route("/api/tickets/pnr-groups/<pnr>/delete", methods=["POST"])
 @login_required
 def delete_pnr_group_tickets(pnr):

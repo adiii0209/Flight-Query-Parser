@@ -4701,13 +4701,17 @@ let _notifData = { merge_count: 0, merge_groups: [], duplicate_count: 0, process
 let _activeNotifPanel = null;
 let _mergedViewActive = false;
 
+let _notificationRequest = 0;
+
 async function loadNotifications({ force = false } = {}) {
     // Throttle: skip if fetched recently and not forced
     const now = Date.now();
     if (!force && (now - _lastNotificationFetchAt) < NOTIF_THROTTLE_MS) return;
+    const request = ++_notificationRequest;
     try {
         const r = await fetch('/api/tickets/notifications');
-        if (!r.ok) return;
+        // A later request, or a change made here, makes this answer out of date.
+        if (!r.ok || request !== _notificationRequest) return;
         const previousDuplicateCount = parseMoneyValue(_notifData.duplicate_count);
         const previousActiveProcessingCount = Array.isArray(_notifData.processing_batches)
             ? _notifData.processing_batches.reduce((sum, batch) => sum + parseMoneyValue(batch.pending_count), 0)
@@ -5019,7 +5023,12 @@ function toggleAllMergeGroups() {
 
 async function applyToMergeGroups(groups, action) {
     let done = 0;
+    let index = 0;
+    const panel = document.getElementById('notifPanel');
+    panel?.querySelectorAll('button, input').forEach((node) => { node.disabled = true; });
     for (const group of groups) {
+        const progress = document.getElementById('mergeSelectAllBtn');
+        if (progress) progress.textContent = `Deleting ${++index} of ${groups.length}…`;
         const r = await fetch(`/api/tickets/pnr-groups/${encodeURIComponent(group.pnr)}/${action}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -5033,11 +5042,36 @@ async function applyToMergeGroups(groups, action) {
     return done;
 }
 
-async function dismissSelectedMergeGroups() {
+// Cards leave the list straight away; they come back only if the server refuses.
+async function dismissMergeGroups(groups) {
+    const gone = new Set(groups.map((group) => group.pnr));
+    _notificationRequest += 1;
+    _notifData.merge_groups = (_notifData.merge_groups || []).filter((group) => !gone.has(group.pnr));
+    _notifData.merge_count = _notifData.merge_groups.length;
+    writeCachedJson(TICKETS_NOTIFICATIONS_CACHE_KEY, _notifData);
+    _updateNotifBadges();
+    if (_activeNotifPanel === 'merge') _renderMergePanel(document.getElementById('notifPanel'));
+
+    const r = await fetch('/api/tickets/pnr-groups/dismiss', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+            groups: groups.map((group) => ({ pnr: group.pnr, ticket_ids: group.tickets.map((t) => t.ticket_id) }))
+        })
+    }).catch(() => null);
+    if (r?.ok) {
+        showToast(`Dismissed ${groups.length} request${groups.length === 1 ? '' : 's'}`, 'info');
+        return;
+    }
+    showToast('Dismiss failed', 'error');
+    await loadNotifications({ force: true });
+    if (_activeNotifPanel === 'merge') _renderMergePanel(document.getElementById('notifPanel'));
+}
+
+function dismissSelectedMergeGroups() {
     const groups = getSelectedMergeGroups();
     if (!groups.length) { showToast('Select at least one request', 'error'); return; }
-    const done = await applyToMergeGroups(groups, 'dismiss');
-    if (done) showToast(`Dismissed ${done} request${done === 1 ? '' : 's'}`, 'info');
+    return dismissMergeGroups(groups);
 }
 
 async function deleteSelectedMergeGroups() {
@@ -5470,22 +5504,8 @@ function mergeSelectedPnrTickets(pnr, forceMerge, fallbackTicketIds) {
     mergePnrGroup(pnr, forceMerge, ticketIds.length ? ticketIds : (fallbackTicketIds || []));
 }
 
-async function dismissPnrGroup(pnr, ticketIds) {
-    try {
-        const r = await fetch(`/api/tickets/pnr-groups/${encodeURIComponent(pnr)}/dismiss`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ticket_ids: ticketIds })
-        });
-        const result = await r.json();
-        if (!r.ok) { showToast(result.error || 'Dismiss failed', 'error'); return; }
-        showToast(result.message, 'info');
-        await loadNotifications({ force: true });
-        if (_activeNotifPanel === 'merge') _renderMergePanel(document.getElementById('notifPanel'));
-    } catch (e) {
-        console.error(e);
-        showToast('Dismiss failed', 'error');
-    }
+function dismissPnrGroup(pnr, ticketIds) {
+    return dismissMergeGroups([{ pnr, tickets: ticketIds.map((ticket_id) => ({ ticket_id })) }]);
 }
 
 async function deleteSelectedPnrTickets(pnr) {
