@@ -690,7 +690,8 @@ function renderWebCheckinPanel() {
     badge.textContent = String(badgeCount);
     badge.style.display = badgeCount ? 'inline-flex' : 'none';
 
-    body.innerHTML = focusedTicketsHTML
+    // While the panel is closed only the badge matters; building its cards slowed every refresh.
+    body.innerHTML = !webCheckinPanelOpen ? '' : focusedTicketsHTML
         ? `
         <section class="web-checkin-section">
             <div class="web-checkin-section-header">
@@ -720,7 +721,7 @@ function renderWebCheckinPanel() {
             </div>
             <div class="web-checkin-list">
                 ${urgentFlights.length
-                    ? urgentFlights.map((ticket) => renderWebCheckinCard(ticket)).join('')
+                    ? urgentFlights.slice(0, 100).map((ticket) => renderWebCheckinCard(ticket)).join('')
                     : renderWebCheckinEmptyState(`No ${webCheckinStatusFilter} flights in the next 48 hours.`)}
             </div>
         </section>
@@ -728,7 +729,7 @@ function renderWebCheckinPanel() {
             <div class="web-checkin-section-header">
                 <h4>Upcoming flights</h4>
                 <div style="display:flex;align-items:center;gap:0.55rem;">
-                    <span>${upcomingFlights.length} shown</span>
+                    <span>${upcomingFlights.length > 100 ? `first 100 of ${upcomingFlights.length}` : `${upcomingFlights.length} shown`}</span>
                     <select class="web-checkin-filter" onchange="setWebCheckinWindow(this.value)">
                         <option value="7" ${Number(webCheckinWindowDays) === 7 ? 'selected' : ''}>7 days</option>
                         <option value="10" ${Number(webCheckinWindowDays) === 10 ? 'selected' : ''}>10 days</option>
@@ -739,7 +740,7 @@ function renderWebCheckinPanel() {
             </div>
             <div class="web-checkin-list">
                 ${upcomingFlights.length
-                    ? upcomingFlights.map((ticket) => renderWebCheckinCard(ticket, { showOpenButton: true })).join('')
+                    ? upcomingFlights.slice(0, 100).map((ticket) => renderWebCheckinCard(ticket, { showOpenButton: true })).join('')
                     : renderWebCheckinEmptyState(`No ${webCheckinStatusFilter} upcoming flights in the selected window.`)}
             </div>
         </section>
@@ -2997,10 +2998,15 @@ function hydrateTicketsFromCache() {
 
 function persistTicketsCacheSnapshot() {
     knownTicketIds = new Set((allTickets || []).map((ticket) => ticket?.id).filter(Boolean));
+    writeTicketsCache();
+}
+
+// The browser cache only needs enough for an instant first screen; the full list is fetched anyway.
+function writeTicketsCache() {
     writeCachedJson(TICKETS_CACHE_KEY, {
         cached_at: Date.now(),
         total_count: totalAvailableTickets,
-        tickets: allTickets
+        tickets: allTickets.slice(0, 120)
     });
 }
 
@@ -3105,11 +3111,7 @@ async function loadTickets(options = {}) {
         // NOTE: Do NOT call cacheTicketDetail on list stubs here. List-view tickets
         // are incomplete (no barcodes, ledger ops, etc.) — persisting them would cause
         // getCachedTicketDetail to serve stale/incomplete data as if it were a full detail.
-        writeCachedJson(TICKETS_CACHE_KEY, {
-            cached_at: Date.now(),
-            total_count: totalAvailableTickets,
-            tickets: allTickets
-        });
+        writeTicketsCache();
         hasInitializedTicketFeed = true;
         if (render) {
             renderTicketCards();
@@ -4372,19 +4374,14 @@ function patchTicketCards(items) {
         const nextHtml = buildTicketCardHtml(ticket);
         let currentNode = existingMap.get(ticketId);
 
-        if (currentNode) {
-            if (currentNode.outerHTML !== nextHtml) {
-                const wrapper = document.createElement('div');
-                wrapper.innerHTML = nextHtml;
-                const replacementNode = wrapper.firstElementChild;
-                currentNode.replaceWith(replacementNode);
-                currentNode = replacementNode;
-                existingMap.set(ticketId, currentNode);
-            }
-        } else {
+        // Compare with the HTML the card was built from; the browser's outerHTML rarely matches it.
+        if (!currentNode || currentNode.cardHtml !== nextHtml) {
             const wrapper = document.createElement('div');
-            wrapper.innerHTML = nextHtml;
-            currentNode = wrapper.firstElementChild;
+            wrapper.innerHTML = nextHtml.trim();
+            const freshNode = wrapper.firstElementChild;
+            freshNode.cardHtml = nextHtml;
+            if (currentNode) currentNode.replaceWith(freshNode);
+            currentNode = freshNode;
             existingMap.set(ticketId, currentNode);
         }
 
@@ -4526,10 +4523,48 @@ function buildTicketCardHtml(t) {
     </div>`;
 }
 
+// Only this many cards are built at first; more are added as the list is scrolled.
+const TICKET_RENDER_BATCH = 60;
+let ticketRenderLimit = TICKET_RENDER_BATCH;
+let ticketRenderObserver = null;
+
 function renderTicketCards() {
     updateTicketSelectionToolbar();
-    patchTicketCards(getVisibleTicketItems());
+    const items = getVisibleTicketItems();
+    patchTicketCards(items.slice(0, ticketRenderLimit));
+    updateMoreTicketsSentinel(items.length);
     renderWebCheckinPanel();
+}
+
+function updateMoreTicketsSentinel(total) {
+    const container = document.getElementById('ticketCards');
+    if (!container) return;
+    let more = document.getElementById('moreTickets');
+    if (total <= ticketRenderLimit) {
+        ticketRenderObserver?.disconnect();
+        more?.remove();
+        return;
+    }
+    if (!more) {
+        more = document.createElement('button');
+        more.id = 'moreTickets';
+        more.type = 'button';
+        more.className = 'btn-action secondary';
+        more.style.cssText = 'display:block;margin:1rem auto;';
+        more.onclick = () => {
+            ticketRenderLimit += TICKET_RENDER_BATCH;
+            renderTicketCards();
+        };
+        container.after(more);
+    }
+    more.textContent = `Show more (${total - ticketRenderLimit} left)`;
+    ticketRenderObserver?.disconnect();
+    if ('IntersectionObserver' in window) {
+        ticketRenderObserver = new IntersectionObserver((entries) => {
+            if (entries.some((entry) => entry.isIntersecting)) more.click();
+        }, { rootMargin: '600px' });
+        ticketRenderObserver.observe(more);
+    }
 }
 
 function findTicketById(ticketId) {
@@ -4929,7 +4964,8 @@ function _renderMergePanel(panel) {
 
         return `<div class="notif-card">
             <div class="notif-card-header">
-                <div>
+                <input type="checkbox" class="merge-group-checkbox" value="${group.pnr}" aria-label="Select PNR ${group.pnr}" onchange="updateMergeSelection()" style="margin:0.3rem 0.7rem 0 0;">
+                <div style="flex:1;">
                     <div style="font-weight:800;font-size:0.95rem;">PNR ${group.pnr}</div>
                     <div style="font-size:0.78rem;color:var(--text-secondary);margin-top:0.15rem;">${group.ticket_count} tickets · ${paxNames}</div>
                 </div>
@@ -4952,8 +4988,66 @@ function _renderMergePanel(panel) {
             <h3>🔔 PNR Merge Requests <span style="font-size:0.8rem;font-weight:600;color:var(--text-secondary);">(${pendingGroups.length})</span></h3>
             <button class="close-btn" onclick="_closeNotifPanel()">✕</button>
         </div>
+        <div style="display:flex;justify-content:space-between;gap:0.55rem;flex-wrap:wrap;margin-bottom:0.75rem;">
+            <button id="mergeSelectAllBtn" class="notif-btn review" onclick="toggleAllMergeGroups()">Select All</button>
+            <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
+                <button class="notif-btn review" onclick="dismissSelectedMergeGroups()">✕ Dismiss Selected</button>
+                <button class="notif-btn review" style="color:#dc2626;" onclick="deleteSelectedMergeGroups()">🗑 Delete Selected</button>
+            </div>
+        </div>
         <div style="max-height:50vh;overflow-y:auto;">${cardsHtml}</div>
     </div>`;
+}
+
+function getSelectedMergeGroups() {
+    const picked = new Set(Array.from(document.querySelectorAll('.merge-group-checkbox:checked'), (node) => node.value));
+    return (_notifData.merge_groups || []).filter((group) => picked.has(group.pnr));
+}
+
+function updateMergeSelection() {
+    const boxes = Array.from(document.querySelectorAll('.merge-group-checkbox'));
+    const button = document.getElementById('mergeSelectAllBtn');
+    if (button) button.textContent = boxes.length && boxes.every((box) => box.checked) ? 'Clear All' : 'Select All';
+}
+
+function toggleAllMergeGroups() {
+    const boxes = Array.from(document.querySelectorAll('.merge-group-checkbox'));
+    const check = !boxes.every((box) => box.checked);
+    boxes.forEach((box) => { box.checked = check; });
+    updateMergeSelection();
+}
+
+async function applyToMergeGroups(groups, action) {
+    let done = 0;
+    for (const group of groups) {
+        const r = await fetch(`/api/tickets/pnr-groups/${encodeURIComponent(group.pnr)}/${action}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticket_ids: group.tickets.map((t) => t.ticket_id) })
+        }).catch(() => null);
+        if (r?.ok) done += 1;
+    }
+    if (done < groups.length) showToast(`${groups.length - done} of ${groups.length} requests failed`, 'error');
+    await loadNotifications({ force: true });
+    if (_activeNotifPanel === 'merge') _renderMergePanel(document.getElementById('notifPanel'));
+    return done;
+}
+
+async function dismissSelectedMergeGroups() {
+    const groups = getSelectedMergeGroups();
+    if (!groups.length) { showToast('Select at least one request', 'error'); return; }
+    const done = await applyToMergeGroups(groups, 'dismiss');
+    if (done) showToast(`Dismissed ${done} request${done === 1 ? '' : 's'}`, 'info');
+}
+
+async function deleteSelectedMergeGroups() {
+    const groups = getSelectedMergeGroups();
+    if (!groups.length) { showToast('Select at least one request', 'error'); return; }
+    const tickets = groups.reduce((sum, group) => sum + group.tickets.length, 0);
+    if (!confirm(`Permanently delete ALL ${tickets} tickets in ${groups.length} selected PNR${groups.length === 1 ? '' : 's'}?\n\nThis cannot be undone. To only hide the requests, use Dismiss instead.`)) return;
+    const done = await applyToMergeGroups(groups, 'delete');
+    if (done) showToast(`Deleted the tickets of ${done} PNR${done === 1 ? '' : 's'}`, 'success');
+    await loadTickets();
 }
 
 function formatLocalDateTime(isoDate) {
