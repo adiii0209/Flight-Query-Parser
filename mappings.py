@@ -19,7 +19,9 @@ AIRPORT_CODES = {
     "CNN": "Kannur", "TRZ": "Tiruchirappalli", "JDH": "Jodhpur", "JSA": "Jaisalmer", "JGA": "Jamnagar",
     "BKB": "Bikaner", "GAY": "Gaya", "DBG": "Darbhanga", "JRG": "Jharsuguda", "GBI": "Kalaburagi",
     "CDP": "Kadapa", "KJB": "Kurnool", "SDW": "Sindhudurg", "KBK": "Kushinagar", "NDC": "Nanded",
-    "DPA": "Durgapur", "TEI": "Tezu", "HDO": "Hindon", "CJB": "Coimbatore",
+    "RDP": "Durgapur", "TEI": "Tezu", "HDO": "Hindon", "CJB": "Coimbatore",
+    "GOX": "Goa Mopa", "DXN": "Noida", "AYJ": "Ayodhya", "PYG": "Pakyong", "DGH": "Deoghar",
+    "KQH": "Kishangarh", "HSR": "Rajkot Hirasar",
     
     # ===== UNITED STATES (Major hubs first) =====
     "ATL": "Atlanta Hartsfield-Jackson", "LAX": "Los Angeles", "ORD": "Chicago O'Hare", 
@@ -80,7 +82,7 @@ AIRPORT_CODES = {
     # ===== MIDDLE EAST (Major hubs first) =====
     "DXB": "Dubai International", "DWC": "Dubai Al Maktoum", "DOH": "Doha Hamad", "AUH": "Zayed International", "JED": "Jeddah",
     "RUH": "Riyadh King Khalid", "KWI": "Kuwait", "CAI": "Cairo", "TLV": "Tel Aviv Ben Gurion",
-    "MCT": "Muscat", "SLL": "Salalah", "SOH": "Sohar", "BAH": "Bahrain", "AMM": "Amman Queen Alia", "BEY": "Beirut",
+    "MCT": "Muscat", "SLL": "Salalah", "OHS": "Sohar", "BAH": "Bahrain", "AMM": "Amman Queen Alia", "BEY": "Beirut",
     "SHJ": "Sharjah", "DMM": "Dammam King Fahd", "MED": "Madinah", "TIF": "Taif",
     "GIZ": "Jizan", "AJF": "Al Jouf", "ELQ": "Gassim", "HAS": "Hail", "TUU": "Tabuk",
     "AHB": "Abha", "URY": "Gurayat", "RAE": "Arar", "BGW": "Baghdad", "BSR": "Basra",
@@ -225,6 +227,19 @@ AIRPORT_CODES = {
     "TBS": "Tbilisi", "EVN": "Yerevan", "GYD": "Baku", "KBL": "Kabul",
     "ISB": "Islamabad", "KHI": "Karachi", "LHE": "Lahore", "SKT": "Sialkot",
     "PEW": "Peshawar", "MUX": "Multan", "UET": "Quetta", "ISU": "Sulaymaniyah",
+}
+
+# Other names tickets print for an airport. Used to stop false "city does not match
+# code" warnings and to work out a missing code from the city name.
+CITY_ALIASES = {
+    "BLR": ["Bangalore"], "BOM": ["Bombay"], "CCU": ["Calcutta"], "MAA": ["Madras"],
+    "COK": ["Cochin"], "CCJ": ["Calicut"], "DEL": ["New Delhi", "Delhi NCR"],
+    "TRV": ["Trivandrum"], "VTZ": ["Visakhapatnam", "Vizag"], "IXE": ["Mangaluru"],
+    "MYQ": ["Mysuru"], "IXG": ["Belagavi"], "IXD": ["Prayagraj"], "BBI": ["Bhubaneswar"],
+    "BDQ": ["Baroda"], "PNQ": ["Poona"], "IXB": ["Siliguri"], "RDP": ["Andal"],
+    "GOI": ["Dabolim", "South Goa"], "GOX": ["Goa", "Mopa", "North Goa"],
+    "HSR": ["Rajkot", "Hirasar"], "HDO": ["Ghaziabad"], "DXN": ["Jewar"],
+    "DPS": ["Bali", "Denpasar"], "SGN": ["Saigon"],
 }
 
 AIRLINE_CODES = {
@@ -564,8 +579,14 @@ AIRPORT_TZ_MAP = {
     "CNN": "Asia/Kolkata", "TRZ": "Asia/Kolkata", "JDH": "Asia/Kolkata", "JSA": "Asia/Kolkata",
     "JGA": "Asia/Kolkata", "BKB": "Asia/Kolkata", "GAY": "Asia/Kolkata", "DBG": "Asia/Kolkata",
     "JRG": "Asia/Kolkata", "GBI": "Asia/Kolkata", "CDP": "Asia/Kolkata", "KJB": "Asia/Kolkata",
-    "SDW": "Asia/Kolkata", "KBK": "Asia/Kolkata", "NDC": "Asia/Kolkata", "DPA": "Asia/Kolkata",
-    "TEI": "Asia/Kolkata", "HDO": "Asia/Kolkata",
+    "SDW": "Asia/Kolkata", "KBK": "Asia/Kolkata", "NDC": "Asia/Kolkata", "RDP": "Asia/Kolkata",
+    "TEI": "Asia/Kolkata", "HDO": "Asia/Kolkata", "CJB": "Asia/Kolkata", "GOX": "Asia/Kolkata",
+    "DXN": "Asia/Kolkata", "AYJ": "Asia/Kolkata", "PYG": "Asia/Kolkata", "DGH": "Asia/Kolkata",
+    "KQH": "Asia/Kolkata", "HSR": "Asia/Kolkata",
+    "ACE": "Atlantic/Canary", "FUE": "Atlantic/Canary", "LPA": "Atlantic/Canary", "TFS": "Atlantic/Canary",
+    "CGY": "Asia/Manila", "TAC": "Asia/Manila", "KOP": "Asia/Bangkok", "SDA": "Asia/Baghdad",
+    "TXL": "Europe/Berlin", "CLE": "America/New_York", "KYP": "Asia/Yangon", "PNL": "Europe/Rome",
+    "ZVK": "Asia/Vientiane",
     
     # ===== UNITED STATES (With DST) =====
     "ATL": "America/New_York", "JFK": "America/New_York", "EWR": "America/New_York",
@@ -649,7 +670,7 @@ AIRPORT_TZ_MAP = {
     
     # ===== MIDDLE EAST =====
     "DXB": "Asia/Dubai", "AUH": "Asia/Dubai", "DWC": "Asia/Dubai", "SHJ": "Asia/Dubai", "DOH": "Asia/Qatar",
-    "MCT": "Asia/Muscat", "SLL": "Asia/Muscat", "SOH": "Asia/Muscat", "BAH": "Asia/Bahrain", "KWI": "Asia/Kuwait",
+    "MCT": "Asia/Muscat", "SLL": "Asia/Muscat", "OHS": "Asia/Muscat", "BAH": "Asia/Bahrain", "KWI": "Asia/Kuwait",
     "RUH": "Asia/Riyadh", "JED": "Asia/Riyadh", "DMM": "Asia/Riyadh", "MED": "Asia/Riyadh",
     "TIF": "Asia/Riyadh", "GIZ": "Asia/Riyadh", "AJF": "Asia/Riyadh", "ELQ": "Asia/Riyadh",
     "HAS": "Asia/Riyadh", "TUU": "Asia/Riyadh", "AHB": "Asia/Riyadh", "URY": "Asia/Riyadh",

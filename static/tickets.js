@@ -78,6 +78,7 @@ let fareQuickFillDraft = '';
 const fareQuickFillDraftByTicket = new Map();
 const AIRLINE_CODE_MAP = window.AIRLINE_CODE_MAP || {};
 const AIRPORT_CODE_MAP = window.AIRPORT_CODE_MAP || {};
+const AIRPORT_CITY_ALIASES = window.AIRPORT_CITY_ALIASES || {};
 const AIRPORT_GEO_MAP = window.AIRPORT_GEO_MAP || {};
 const AIRPORT_TZ_MAP = window.AIRPORT_TZ_MAP || {};
 const AIRPORT_GEO_ROUTE_FACTOR = 1.08;
@@ -2076,31 +2077,40 @@ function normalizeCityName(value) {
     return safe(value, '')
         .toString()
         .toLowerCase()
-        .replace(/international|airport|airfield|metro|city/g, ' ')
+        .replace(/\(.*?\)/g, ' ')
+        .replace(/\b(?:terminal\s*\w+|t\d[a-z]?)\b/g, ' ')
+        .replace(/\b(?:international|intl|airport|airfield|metro)\b/g, ' ')
         .replace(/[^a-z0-9]/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
 }
 
-function cityNamesMatch(leftCityName, rightCityName) {
-    const normalizedLeft = normalizeCityName(leftCityName);
-    const normalizedRight = normalizeCityName(rightCityName);
-    if (!normalizedLeft || !normalizedRight) return false;
-    return normalizedLeft === normalizedRight;
+// Same rules as airport_matching.py; change both together.
+function getAirportCityNames(airportCode) {
+    return [AIRPORT_CODE_MAP[airportCode], ...(AIRPORT_CITY_ALIASES[airportCode] || [])]
+        .map(normalizeCityName)
+        .filter(Boolean);
 }
 
-function isKnownMappedCityName(cityName) {
-    if (!cityName) return false;
-    return Object.values(AIRPORT_CODE_MAP).some((mappedCityName) => cityNamesMatch(cityName, mappedCityName));
-}
-
-function getAirportCodeForCityName(cityName) {
-    const normalizedCityName = normalizeCityName(cityName);
-    if (!normalizedCityName) return '';
-    const match = Object.entries(AIRPORT_CODE_MAP).find(([, mappedCityName]) =>
-        normalizeCityName(mappedCityName) === normalizedCityName
+function cityMatchesAirport(cityName, airportCode) {
+    const wanted = normalizeCityName(cityName);
+    if (!wanted) return false;
+    return getAirportCityNames(airportCode).some((name) =>
+        name === wanted || name.startsWith(`${wanted} `) || wanted.startsWith(`${name} `)
     );
-    return match ? match[0] : '';
+}
+
+function getAirportCodesForCityName(cityName) {
+    const wanted = normalizeCityName(cityName);
+    if (!wanted) return [];
+    const exact = [];
+    const prefix = [];
+    Object.keys(AIRPORT_CODE_MAP).forEach((code) => {
+        const names = getAirportCityNames(code);
+        if (names.includes(wanted)) exact.push(code);
+        else if (names.some((name) => name.startsWith(`${wanted} `))) prefix.push(code);
+    });
+    return exact.length ? exact : prefix;
 }
 
 function doesBookingDateNeedWarning(value) {
@@ -2141,9 +2151,11 @@ function getAirportCityValidation(point) {
     const cityName = safe(point?.city, '').toString().trim();
     const mappedCityName = airportCode ? AIRPORT_CODE_MAP[airportCode] : '';
     const airportKnown = !!mappedCityName;
-    const cityKnown = !!cityName && isKnownMappedCityName(cityName);
-    const mappedAirportCode = cityName ? getAirportCodeForCityName(cityName) : '';
-    const pairMatches = airportKnown && cityName ? cityNamesMatch(cityName, mappedCityName) : false;
+    const pairMatches = airportKnown && cityName ? cityMatchesAirport(cityName, airportCode) : false;
+    const cityCodes = cityName ? getAirportCodesForCityName(cityName) : [];
+    const cityKnown = pairMatches || cityCodes.length > 0;
+    // Only suggest a code when the city has exactly one airport.
+    const mappedAirportCode = cityCodes.length === 1 ? cityCodes[0] : '';
 
     let airportMessage = null;
     let cityMessage = null;

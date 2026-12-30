@@ -60,7 +60,8 @@ from copy import deepcopy
 from urllib.parse import urlparse
 from werkzeug.utils import secure_filename
 from flight_duration_validator import annotate_segments_with_duration_warnings
-from mappings import AIRLINE_CODES, AIRPORT_CODES, AIRPORT_TZ_MAP, AIRPORT_GEO
+from mappings import AIRLINE_CODES, AIRPORT_CODES, AIRPORT_TZ_MAP, AIRPORT_GEO, CITY_ALIASES
+from airport_matching import normalize_segment_airports
 
 import pytesseract
 try:
@@ -3876,12 +3877,19 @@ def receive_ticket():
     print(json.dumps(data, indent=2, default=str))
     print("=================================\n")
 
+    return _save_parsed_ticket(data)
+
+
+def _save_parsed_ticket(data, acting_user=None):
+    """Save one parsed ticket payload. Used by the email parser and Smart Import."""
     try:
         booking = data.get("booking") or {}
         passengers = data.get("passengers") or []
         segments = data.get("segments") or []
         journey = data.get("journey") or {}
         metadata = data.get("metadata") or {}
+        # Before legs are grouped: layover detection compares airport codes.
+        normalize_segment_airports(segments)
         processing_batch_id = (
             (metadata.get("processing_batch_id") or metadata.get("batch_id") or data.get("processing_batch_id") or data.get("batch_id") or "").strip()
             if isinstance(metadata, dict) else str(data.get("processing_batch_id") or data.get("batch_id") or "").strip()
@@ -3917,8 +3925,8 @@ def receive_ticket():
         else:
             trip_type = "one_way"
 
-        # Find a user to associate with (use first available user for API tickets)
-        user = User.query.first()
+        # Smart Import belongs to whoever uploaded it; API tickets use the first user.
+        user = acting_user or User.query.first()
         if not user:
             return jsonify({"error": "No users found in system"}), 400
 
@@ -4158,6 +4166,69 @@ def receive_ticket():
         return jsonify({"error": f"Failed to process ticket: {str(e)}"}), 500
 
 
+# ==================== TICKET SMART IMPORT ====================
+
+_SMART_IMPORT_MAX_BYTES = 10 * 1024 * 1024
+
+
+@app.route("/api/tickets/smart-import", methods=["POST"])
+@login_required
+def smart_import_ticket():
+    """Parse an uploaded ticket PDF or pasted text with the email parser's pipeline."""
+    upload = request.files.get("file")
+    raw_text = (request.form.get("text") or "").strip()
+
+    if upload and upload.filename:
+        pdf_bytes = upload.read(_SMART_IMPORT_MAX_BYTES + 1)
+        if len(pdf_bytes) > _SMART_IMPORT_MAX_BYTES:
+            return jsonify({"error": "The PDF is larger than 10 MB."}), 413
+        try:
+            import fitz  # PyMuPDF, same extraction as the email parser
+            with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+                raw_text = "".join(page.get_text() for page in doc).strip()
+        except Exception:
+            app.logger.exception("Smart Import could not read the PDF")
+            return jsonify({"error": "Could not read that file. Upload a PDF ticket."}), 400
+        if not raw_text:
+            return jsonify({"error": "This PDF has no selectable text (it is a scan). Paste the ticket text instead."}), 400
+
+    if not raw_text:
+        return jsonify({"error": "Upload a PDF or paste the ticket text."}), 400
+
+    user = User.query.get(session["user_id"])
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+
+    try:
+        from ticket_parser.parse_pipeline import parse_ticket_text
+        from ticket_parser.llm_extractor import _extract_pnr
+        parsed = parse_ticket_text(raw_text)
+    except Exception:
+        app.logger.exception("Smart Import parsing failed")
+        return jsonify({"error": "The parser failed on this ticket. Please try again."}), 502
+
+    parsed = [ticket for ticket in parsed if ticket.get("segments")]
+    if not parsed:
+        return jsonify({"error": "No flights found in this ticket."}), 422
+
+    pnr = _extract_pnr(raw_text)
+    saved, failed = [], []
+    for ticket in parsed:
+        if pnr and (ticket.get("booking") or {}).get("pnr") in (None, "", "N/A"):
+            ticket.setdefault("booking", {})["pnr"] = pnr
+        response, status = _save_parsed_ticket(ticket, acting_user=user)
+        body = response.get_json()
+        if status == 201:
+            body["airport_check"] = (ticket.get("metadata") or {}).get("airport_check")
+            saved.append(body)
+        else:
+            failed.append(body.get("error", "Could not save the ticket."))
+
+    if not saved:
+        return jsonify({"error": failed[0]}), 500
+    return jsonify({"tickets": saved, "errors": failed}), 201
+
+
 # ==================== TICKETS PAGE ====================
 
 
@@ -4169,6 +4240,7 @@ def tickets_page():
         'tickets.html',
         airline_codes=AIRLINE_CODES,
         airport_codes=AIRPORT_CODES,
+        airport_city_aliases=CITY_ALIASES,
         airport_geo_map=AIRPORT_GEO,
         airport_tz_map=AIRPORT_TZ_MAP,
     )

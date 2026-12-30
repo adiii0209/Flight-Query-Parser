@@ -3788,6 +3788,7 @@
                         </div>
                     </div>
                     <div class="ticket-toolbar-actions">
+                        <button class="btn-action secondary" onclick="openSmartImport()">Smart Import</button>
                         <button class="btn-action web-checkin-trigger" onclick="toggleWebCheckinPanel()">
                             <span class="action-label">
                                 <svg class="btn-inline-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor"
@@ -3858,10 +3859,12 @@
     <script>
         window.AIRLINE_CODE_MAP = {{ airline_codes | tojson }};
         window.AIRPORT_CODE_MAP = {{ airport_codes | tojson }};
+        window.AIRPORT_CITY_ALIASES = {{ airport_city_aliases | tojson }};
         window.AIRPORT_GEO_MAP = {{ airport_geo_map | tojson }};
         window.AIRPORT_TZ_MAP = {{ airport_tz_map | tojson }};
     </script>
-    <script src="{{ url_for('static', filename='tickets.js') }}?v=20260828a"></script>
+    <script src="{{ url_for('static', filename='tickets.js') }}?v=20261230a"></script>
+    <script src="{{ url_for('static', filename='ticket-smart-import.js') }}?v=20261230a"></script>
 </body>
 
 </html>
