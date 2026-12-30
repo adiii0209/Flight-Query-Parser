@@ -161,6 +161,27 @@ class TicketRead(db.Model):
     user_id = db.Column(db.String, db.ForeignKey('user.id'), nullable=False)
     ticket_id = db.Column(db.String, db.ForeignKey('ticket.id'), nullable=False)
 
+class TicketProcessingBatch(db.Model):
+    """Emails the parser is still working on. In the database so every worker sees them."""
+    id = db.Column(db.String, primary_key=True)  # "<user_id>:<batch_id>"
+    user_id = db.Column(db.String, nullable=False, index=True)
+    batch_id = db.Column(db.String, nullable=False, index=True)
+    source = db.Column(db.String(30))
+    label = db.Column(db.Text)
+    ticket_count = db.Column(db.Integer, default=1)
+    received_count = db.Column(db.Integer, default=0)
+    created_at_ts = db.Column(db.Float)
+    updated_at_ts = db.Column(db.Float)
+    visible_until_ts = db.Column(db.Float)
+
+
+class PnrMergeDismissal(db.Model):
+    """A merge suggestion the user closed. It returns if the PNR gets another ticket."""
+    id = db.Column(db.String, primary_key=True)  # "<organization_id>:<PNR>"
+    organization_id = db.Column(db.String, index=True)
+    ticket_ids = db.Column(db.Text)
+
+
 class Aggregator(db.Model):
     id = db.Column(db.String, primary_key=True, default=lambda: str(uuid.uuid4()))
     name = db.Column(db.String(120), nullable=False)  # e.g. Indigo, Riya, TBO, Amadeus

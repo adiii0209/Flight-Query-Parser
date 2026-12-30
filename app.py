@@ -37,7 +37,9 @@ from models import (
     TicketOperation, OperationLedgerLink, BookingGroup, FareRule,
     OwnershipTrip, OwnershipSubtask, OwnershipReminder, OwnershipTaskTemplate,
     OwnershipTaskTemplateItem, OwnershipEmployee, OwnershipSyncState, OwnershipRealtimeEvent,
+    TicketProcessingBatch, PnrMergeDismissal,
 )
+from trip_compare import flight_differences
 from extensions import db
 from cache_backend import DashboardCache
 try:
@@ -307,9 +309,7 @@ _PLAYWRIGHT_LAUNCH_ARGS = [
     "--use-mock-keychain",
     "--font-render-hinting=medium",
 ]
-_ticket_processing_batches = {}
-_ticket_processing_lock = threading.Lock()
-_TICKET_PROCESSING_TTL_SECONDS = 60 * 45
+_TICKET_PROCESSING_TTL_SECONDS = 60 * 10
 _TICKET_PROCESSING_MIN_VISIBLE_SECONDS = 6
 _ticket_dashboard_streams = {}
 _ticket_dashboard_streams_lock = threading.Lock()
@@ -762,17 +762,6 @@ def _resolve_processing_user_id(payload=None):
     return user.id if user else None
 
 
-def _cleanup_ticket_processing_batches():
-    now_ts = datetime.utcnow().timestamp()
-    with _ticket_processing_lock:
-        stale_keys = [
-            key for key, batch in _ticket_processing_batches.items()
-            if (now_ts - float(batch.get("updated_at_ts", batch.get("created_at_ts", now_ts)))) > _TICKET_PROCESSING_TTL_SECONDS
-        ]
-        for key in stale_keys:
-            _ticket_processing_batches.pop(key, None)
-
-
 def _register_ticket_processing_batch(payload):
     user_id = _resolve_processing_user_id(payload)
     if not user_id:
@@ -790,76 +779,92 @@ def _register_ticket_processing_batch(payload):
     if ticket_count <= 0:
         raise ValueError("ticket_count must be greater than 0.")
 
-    now_iso = datetime.utcnow().isoformat()
     now_ts = datetime.utcnow().timestamp()
-    with _ticket_processing_lock:
-        _ticket_processing_batches[(str(user_id), batch_id)] = {
-            "user_id": str(user_id),
-            "batch_id": batch_id,
-            "ticket_count": ticket_count,
-            "pending_count": ticket_count,
-            "display_count": ticket_count,
-            "received_count": 0,
-            "source": (payload.get("source") or "email").strip() if isinstance(payload.get("source"), str) else "email",
-            "label": (payload.get("label") or "").strip() if isinstance(payload.get("label"), str) else "",
-            "created_at": now_iso,
-            "updated_at": now_iso,
-            "created_at_ts": now_ts,
-            "updated_at_ts": now_ts,
-            "visible_until_ts": now_ts + _TICKET_PROCESSING_MIN_VISIBLE_SECONDS,
-        }
+    TicketProcessingBatch.query.filter(
+        TicketProcessingBatch.updated_at_ts < now_ts - _TICKET_PROCESSING_TTL_SECONDS
+    ).delete(synchronize_session=False)
+    db.session.merge(TicketProcessingBatch(
+        id=f"{user_id}:{batch_id}",
+        user_id=str(user_id),
+        batch_id=batch_id,
+        source=(payload.get("source") or "email").strip() if isinstance(payload.get("source"), str) else "email",
+        label=(payload.get("label") or "").strip() if isinstance(payload.get("label"), str) else "",
+        ticket_count=ticket_count,
+        received_count=0,
+        created_at_ts=now_ts,
+        updated_at_ts=now_ts,
+        visible_until_ts=now_ts + _TICKET_PROCESSING_MIN_VISIBLE_SECONDS,
+    ))
+    db.session.commit()
     return user_id, batch_id
 
 
-def _mark_ticket_processing_received(user_id, batch_id):
-    if not user_id or not batch_id:
+def _mark_ticket_processing_received(batch_id):
+    if not batch_id:
         return
-
-    key = (str(user_id), str(batch_id))
-    now_iso = datetime.utcnow().isoformat()
     now_ts = datetime.utcnow().timestamp()
-    with _ticket_processing_lock:
-        batch = _ticket_processing_batches.get(key)
-        if not batch:
-            return
-        batch["received_count"] = int(batch.get("received_count", 0)) + 1
-        batch["pending_count"] = max(0, int(batch.get("pending_count", 0)) - 1)
-        batch["updated_at"] = now_iso
-        batch["updated_at_ts"] = now_ts
-        batch["display_count"] = batch["pending_count"]
-        batch["visible_until_ts"] = max(float(batch.get("visible_until_ts", now_ts)), now_ts + _TICKET_PROCESSING_MIN_VISIBLE_SECONDS)
-        if batch["pending_count"] <= 0 and now_ts >= float(batch.get("visible_until_ts", now_ts)):
-            _ticket_processing_batches.pop(key, None)
+    for batch in TicketProcessingBatch.query.filter_by(batch_id=str(batch_id)).all():
+        batch.received_count = (batch.received_count or 0) + 1
+        batch.updated_at_ts = now_ts
+        batch.visible_until_ts = now_ts + _TICKET_PROCESSING_MIN_VISIBLE_SECONDS
+    db.session.commit()
+
+
+def _end_ticket_processing_batch(batch_id):
+    """The parser gave up on this email. Returns the users who were waiting for it."""
+    batches = TicketProcessingBatch.query.filter_by(batch_id=str(batch_id)).all()
+    user_ids = [batch.user_id for batch in batches]
+    for batch in batches:
+        db.session.delete(batch)
+    db.session.commit()
+    return user_ids
 
 
 def _get_user_ticket_processing_batches(user_id):
-    _cleanup_ticket_processing_batches()
     now_ts = datetime.utcnow().timestamp()
-    with _ticket_processing_lock:
-        batches = []
-        for key, batch in list(_ticket_processing_batches.items()):
-            batch_user_id, _ = key
-            if str(batch_user_id) != str(user_id):
-                continue
-            if int(batch.get("pending_count", 0)) <= 0 and now_ts >= float(batch.get("visible_until_ts", now_ts)):
-                _ticket_processing_batches.pop(key, None)
-                continue
-            batch_copy = dict(batch)
-            if int(batch_copy.get("pending_count", 0)) <= 0 and now_ts < float(batch_copy.get("visible_until_ts", now_ts)):
-                batch_copy["display_count"] = max(1, int(batch_copy.get("ticket_count", 1)))
-            else:
-                batch_copy["display_count"] = int(batch_copy.get("pending_count", 0))
-            batches.append(batch_copy)
-    batches.sort(key=lambda item: item.get("created_at_ts", 0), reverse=True)
-    return batches
+    result = []
+    rows = TicketProcessingBatch.query.filter(
+        TicketProcessingBatch.user_id == str(user_id),
+        TicketProcessingBatch.updated_at_ts >= now_ts - _TICKET_PROCESSING_TTL_SECONDS,
+    ).order_by(TicketProcessingBatch.created_at_ts.desc()).all()
+    for row in rows:
+        pending = max(0, (row.ticket_count or 0) - (row.received_count or 0))
+        if pending <= 0 and now_ts >= (row.visible_until_ts or 0):
+            continue
+        result.append({
+            "batch_id": row.batch_id,
+            "label": row.label,
+            "ticket_count": row.ticket_count,
+            "pending_count": pending,
+            "display_count": pending or row.ticket_count,
+            "visible_until_ts": row.visible_until_ts,
+        })
+    return result
 
 
 def _dashboard_cache_version_key(user_id, kind):
     return f"ticket-dashboard:version:{kind}:{user_id}"
 
 
+def _ticket_data_version():
+    """Changes whenever a ticket in this organization is added, edited or removed."""
+    count, latest = db.session.query(db.func.count(Ticket.id), db.func.max(Ticket.updated_at)).filter(
+        Ticket.organization_id == session.get("organization_id")
+    ).one()
+    return f"{count}:{latest.isoformat() if hasattr(latest, 'isoformat') else latest}"
+
+
 def _dashboard_cache_version(user_id, kind):
-    return _dashboard_cache.get_int(_dashboard_cache_version_key(user_id, kind), default=1)
+    version = _dashboard_cache.get_int(_dashboard_cache_version_key(user_id, kind), default=1)
+    if getattr(_dashboard_cache, "_redis", None) is not None:
+        return version
+    # Without Redis each worker has its own cache, so key it on what the database holds.
+    reads = db.session.query(db.func.count(TicketRead.id), db.func.max(TicketRead.created_at)).filter(
+        TicketRead.user_id == user_id
+    ).one()
+    seen_at = db.session.query(User.last_ticket_seen_at).filter(User.id == user_id).scalar()
+    dismissed = db.session.query(db.func.count(PnrMergeDismissal.id)).scalar()
+    return f"{version}:{_ticket_data_version()}:{reads[0]}:{reads[1]}:{seen_at}:{dismissed}"
 
 
 def _dashboard_cache_key(kind, user_id, version, **parts):
@@ -911,13 +916,21 @@ def _ticket_notifications_payload(user_id):
         duplicate_status="pending",
         **get_org_scope()
     ).count()
-    processing_batches = _get_user_ticket_processing_batches(user_id)
-    return {
+    return _with_live_fields(user_id, {
         "merge_count": len(pending_merges),
         "merge_groups": pending_merges,
         "duplicate_count": dup_count,
-        "processing_count": sum(int(batch.get("display_count", batch.get("pending_count", 0))) for batch in processing_batches),
-        "processing_batches": processing_batches,
+    })
+
+
+def _with_live_fields(user_id, payload):
+    """Progress and the data version are never served from cache."""
+    batches = _get_user_ticket_processing_batches(user_id)
+    return {
+        **payload,
+        "processing_count": sum(batch["display_count"] for batch in batches),
+        "processing_batches": batches,
+        "version": _ticket_data_version(),
     }
 
 
@@ -2833,6 +2846,41 @@ def ensure_schema_compatibility():
     _upgrade_ticket_json_columns_for_postgres()
     _upgrade_itinerary_json_columns_for_postgres()
     _upgrade_ownership_json_columns_for_postgres()
+    try:
+        _fix_retired_airport_codes()
+    except Exception as e:
+        db.session.rollback()
+        print(f"[AIRPORT FIX] skipped: {e}")
+
+
+def _fix_retired_airport_codes():
+    """Tickets saved while Durgapur was mapped to DPA and Sohar to SOH. Safe to run repeatedly."""
+    from copy import deepcopy
+    from sqlalchemy import String, cast, or_
+    from sqlalchemy.orm.attributes import flag_modified
+
+    text_column = cast(Ticket.segments_data, String)
+    for ticket in Ticket.query.filter(or_(text_column.like('%"DPA"%'), text_column.like('%"SOH"%'))).all():
+        before = _json_list(ticket.segments_data)
+        after = normalize_segment_airports(deepcopy(before))
+        renamed = {}
+        for old, new in zip(before, after):
+            for key in ("departure", "arrival"):
+                was = (old.get(key) or {}).get("airport")
+                now = (new.get(key) or {}).get("airport")
+                if was in ("DPA", "SOH") and now != was:
+                    renamed[was] = now
+        if not renamed:
+            continue
+        journey_text = json.dumps(_json_dict(ticket.journey_data))
+        for was, now in renamed.items():
+            journey_text = journey_text.replace(f'"{was}"', f'"{now}"')
+        ticket.segments_data = after
+        ticket.journey_data = json.loads(journey_text)
+        flag_modified(ticket, "segments_data")
+        flag_modified(ticket, "journey_data")
+    db.session.commit()
+
 
 # ==================== LEDGER ROUTES ====================
 
@@ -4112,7 +4160,8 @@ def _save_parsed_ticket(data, acting_user=None):
                     ])
                     ex_pax_key = "|".join(ex_pax_names)
 
-                    if new_sectors_key and new_sectors_key == ex_sectors_key and new_pax_key == ex_pax_key:
+                    if (new_sectors_key and new_sectors_key == ex_sectors_key and new_pax_key == ex_pax_key
+                            and not flight_differences(segments, ex_segments)):
                         is_duplicate = True
                         duplicate_of = existing.id
                         break
@@ -4140,7 +4189,7 @@ def _save_parsed_ticket(data, acting_user=None):
             db.session.add(ticket)
             db.session.commit()
         if processing_batch_id:
-            _mark_ticket_processing_received(user.id, processing_batch_id)
+            _mark_ticket_processing_received(processing_batch_id)
         _publish_ticket_dashboard_event(
             user.id,
             event_type="ticket_created",
@@ -4630,6 +4679,11 @@ def notify_ticket_processing():
         return jsonify({"error": "Unauthorized"}), 401
 
     payload = request.get_json() or {}
+    if payload.get("status") == "failed":
+        batch_id = str(payload.get("batch_id") or "").strip()
+        for waiting_user_id in _end_ticket_processing_batch(batch_id):
+            _publish_ticket_dashboard_event(waiting_user_id, event_type="processing_batch_failed", batch_id=batch_id)
+        return jsonify({"status": "cleared", "batch_id": batch_id})
     try:
         user_id, batch_id = _register_ticket_processing_batch(payload)
     except ValueError as exc:
@@ -4657,7 +4711,7 @@ def get_ticket_notifications():
     user_id = session["user_id"]
     cached_payload, cache_key = _dashboard_cache_get("notifications", user_id)
     if cached_payload is not None:
-        return _jsonify_dashboard_cache_payload(cached_payload, "HIT", "tickets-notifications")
+        return _jsonify_dashboard_cache_payload(_with_live_fields(user_id, cached_payload), "HIT", "tickets-notifications")
 
     payload = _ticket_notifications_payload(user_id)
     _dashboard_cache_set(cache_key, payload, _TICKET_NOTIFICATIONS_CACHE_TTL_SECONDS)
@@ -4761,16 +4815,34 @@ def get_pending_duplicates():
         pending_query = pending_query.limit(limit)
     pending = pending_query.all()
 
+    # One query for every original, and only the fields the list shows.
+    original_ids = {t.duplicate_of_id for t in pending if t.duplicate_of_id}
+    originals = {
+        t.id: t for t in Ticket.query.filter(
+            Ticket.id.in_(original_ids),
+            Ticket.organization_id == session.get("organization_id"),
+        ).all()
+    } if original_ids else {}
+
     result = []
     for dup_ticket in pending:
-        dup_data = _ticket_dict_with_children(dup_ticket)
-        dup_data["duplicate_status"] = dup_ticket.duplicate_status
-        dup_data["duplicate_of_id"] = dup_ticket.duplicate_of_id
+        dup_data = {
+            "id": dup_ticket.id,
+            "pnr": dup_ticket.pnr,
+            "created_at": dup_ticket.created_at.isoformat(),
+            "grand_total": dup_ticket.grand_total,
+            "currency": dup_ticket.currency,
+            "duplicate_status": dup_ticket.duplicate_status,
+            "duplicate_of_id": dup_ticket.duplicate_of_id,
+            "segments": _json_list(dup_ticket.segments_data),
+            "passengers": _json_list(dup_ticket.passengers_data),
+        }
 
         # Include info about the original ticket
         original_summary = None
+        orig_segments = []
         if dup_ticket.duplicate_of_id:
-            original = Ticket.query.filter_by(id=dup_ticket.duplicate_of_id, **get_org_scope()).first()
+            original = originals.get(dup_ticket.duplicate_of_id)
             if original:
                 orig_passengers = _json_list(original.passengers_data)
                 orig_segments = _json_list(original.segments_data)
@@ -4806,6 +4878,8 @@ def get_pending_duplicates():
                 route_parts.append(arr)
         dup_data["route"] = " \u2192 ".join(route_parts)
         dup_data["passenger_names"] = [p.get("name", "") for p in dup_data["passengers"]]
+        dup_data["differences"] = flight_differences(segments, orig_segments)
+        del dup_data["segments"], dup_data["passengers"]
 
         result.append(dup_data)
 
@@ -4819,6 +4893,26 @@ def get_pending_duplicates():
     }
     _dashboard_cache_set(cache_key, payload, _TICKETS_DUPLICATES_CACHE_TTL_SECONDS)
     return _jsonify_dashboard_cache_payload(payload, "MISS", "tickets-duplicates")
+
+
+@app.route("/api/tickets/duplicates/bulk", methods=["POST"])
+@login_required
+def bulk_review_duplicates():
+    data = request.get_json() or {}
+    status = {"approve": "approved", "reject": "rejected"}.get(data.get("action"))
+    ticket_ids = [i for i in (data.get("ticket_ids") or []) if i]
+    if not status or not ticket_ids:
+        return jsonify({"error": "Choose tickets and an action."}), 400
+    tickets = Ticket.query.filter(
+        Ticket.id.in_(ticket_ids),
+        Ticket.organization_id == session.get("organization_id"),
+        Ticket.duplicate_status == "pending",
+    ).all()
+    for ticket in tickets:
+        ticket.duplicate_status = status
+    db.session.commit()
+    _publish_ticket_dashboard_event(session["user_id"], event_type=f"duplicate_{status}")
+    return jsonify({"count": len(tickets), "ticket_ids": [t.id for t in tickets]})
 
 
 @app.route("/api/tickets/<ticket_id>/approve-duplicate", methods=["POST"])
@@ -4947,12 +5041,12 @@ def _build_pnr_merge_groups(user_id):
         Ticket.pnr != "",
         Ticket.booking_group_id.is_(None),
         or_(Ticket.duplicate_status.is_(None), Ticket.duplicate_status == "approved"),
-    ).options(
-        defer(Ticket.raw_data),
-        defer(Ticket.passengers_data),
-        defer(Ticket.segments_data),
-        defer(Ticket.journey_data)
-    ).order_by(Ticket.created_at.desc()).all()
+    ).options(defer(Ticket.raw_data)).order_by(Ticket.created_at.desc()).all()
+
+    dismissed = {
+        row.id.split(":", 1)[1]: set((row.ticket_ids or "").split(","))
+        for row in PnrMergeDismissal.query.filter_by(organization_id=session.get('organization_id')).all()
+    }
 
     groups = {}
     for ticket in tickets:
@@ -4969,6 +5063,8 @@ def _build_pnr_merge_groups(user_id):
 
     for pnr, pnr_tickets in groups.items():
         if len(pnr_tickets) < 2:
+            continue
+        if {t.id for t in pnr_tickets} <= dismissed.get(pnr, set()):
             continue
         merged_ticket_count = 0
         signatures = [_ticket_signature(ticket) for ticket in pnr_tickets]
@@ -5080,6 +5176,21 @@ def merge_pnr_group(pnr):
         "message": f"Merged {len(selected_tickets)} tickets under PNR {normalized_pnr}.",
         "booking_group_id": booking_group.id,
     })
+
+
+@app.route("/api/tickets/pnr-groups/<pnr>/dismiss", methods=["POST"])
+@login_required
+def dismiss_pnr_group(pnr):
+    ticket_ids = [i for i in ((request.get_json() or {}).get("ticket_ids") or []) if i]
+    if not ticket_ids:
+        return jsonify({"error": "Nothing to dismiss."}), 400
+    org_id = session.get("organization_id")
+    normalized_pnr = (pnr or "").strip().upper()
+    db.session.merge(PnrMergeDismissal(
+        id=f"{org_id}:{normalized_pnr}", organization_id=org_id, ticket_ids=",".join(sorted(ticket_ids))))
+    db.session.commit()
+    _publish_ticket_dashboard_event(session["user_id"], event_type="booking_group_dismissed", pnr=normalized_pnr)
+    return jsonify({"message": f"Dismissed PNR {normalized_pnr}."})
 
 
 @app.route("/api/tickets/pnr-groups/<pnr>/delete", methods=["POST"])

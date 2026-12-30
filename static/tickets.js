@@ -2630,8 +2630,22 @@ function isTicketUnread(ticketOrId, createdAt = '') {
     return ticketsLastSeenAtMs > 0 && createdAtMs > ticketsLastSeenAtMs;
 }
 
+const pendingReadIds = new Set();
+
+// What the server says wins over marks remembered in this browser, so reads made elsewhere show up.
+function adoptServerReadState(tickets) {
+    tickets.forEach((ticket) => {
+        if (typeof ticket?.is_unread !== 'boolean' || pendingReadIds.has(ticket.id)) return;
+        unreadTicketIds.delete(ticket.id);
+        readOverrideTicketIds.delete(ticket.id);
+    });
+    persistUnreadTickets();
+    persistUnreadSeenState();
+}
+
 async function postTicketRead(ticketId) {
     if (!ticketId) return null;
+    pendingReadIds.add(ticketId);
     try {
         const response = await fetch(`/api/tickets/${ticketId}/read`, { method: 'POST' });
         if (!response.ok) return null;
@@ -2653,6 +2667,8 @@ async function postTicketRead(ticketId) {
     } catch (e) {
         console.error('Failed to mark ticket read', e);
         return null;
+    } finally {
+        pendingReadIds.delete(ticketId);
     }
 }
 
@@ -3056,6 +3072,7 @@ async function loadTickets(options = {}) {
         const d = await r.json();
         syncUnreadStateFromServer(d);
         const incomingTickets = (d.tickets || []).map(normalizeTicketFareData);
+        adoptServerReadState(incomingTickets);
         totalAvailableTickets = Number.isFinite(Number(d.total_count)) ? Number(d.total_count) : incomingTickets.length;
         if (notifyNewTickets && hasInitializedTicketFeed && offset === 0) {
             const newTickets = incomingTickets.filter((ticket) => ticket && ticket.id && !knownTicketIds.has(ticket.id));
@@ -3701,13 +3718,8 @@ function scheduleRealtimeRefresh(payload = {}) {
     realtimeRefreshHandle = setTimeout(async () => {
         try {
             const isNewTicket = eventType === 'ticket_created';
-            const shouldRefreshNotifications = ['ticket_created', 'ticket_deleted', 'duplicate_approved', 'duplicate_rejected', 'dashboard_refresh'].includes(eventType);
-            const notifStale = shouldRefreshNotifications && (Date.now() - _lastNotificationFetchAt) > NOTIF_THROTTLE_MS;
-
-            // Only fetch notifications if throttle window has expired
-            if (notifStale) {
-                void loadNotifications();
-            }
+            // Every event can change the badges or the processing pill
+            void loadNotifications({ force: true });
 
             // Always load the first page to surface new/updated tickets
             const snapshot = await loadTickets({ limit: INITIAL_TICKETS_BATCH_SIZE, render: true, notifyNewTickets: isNewTicket });
@@ -4706,8 +4718,36 @@ async function loadNotifications({ force = false } = {}) {
         }
         _scheduleProcessingRefresh();
         _flushArrivalToastIfReady();
+        refreshTicketsIfDataChanged();
     } catch (e) { console.error('Failed to load notifications', e); }
 }
+
+// Live events only reach tabs connected to the same server worker, so also check on a timer.
+let _ticketDataVersion = null;
+let _notificationPollHandle = null;
+
+function refreshTicketsIfDataChanged() {
+    const version = _notifData.version;
+    if (!version) return;
+    const changed = _ticketDataVersion !== null && _ticketDataVersion !== version;
+    _ticketDataVersion = version;
+    if (!changed) return;
+    void loadTickets({ limit: INITIAL_TICKETS_BATCH_SIZE });
+    scheduleDeferredFullSync(1200);
+}
+
+function pollNotifications() {
+    clearTimeout(_notificationPollHandle);
+    const busy = (_notifData.processing_batches || []).some((batch) => parseMoneyValue(batch.pending_count) > 0);
+    _notificationPollHandle = setTimeout(async () => {
+        if (!document.hidden && !dashboardLiveUpdatesPaused) {
+            await loadNotifications({ force: true });
+        }
+        pollNotifications();
+    }, busy ? 4000 : 15000);
+}
+
+pollNotifications();
 
 function _scheduleProcessingRefresh() {
     if (_processingRefreshTimeout) {
@@ -4897,6 +4937,8 @@ function _renderMergePanel(panel) {
             </div>
             <div class="notif-card-actions">
                 <button class="notif-btn review" onclick='openPnrGroupDetail(${JSON.stringify(group).replace(/"/g, "&quot;")})'>🔍 Review</button>
+                <button class="notif-btn review" onclick='openPnrGroupDetail(${JSON.stringify(group).replace(/"/g, "&quot;")})'>🗑 Delete</button>
+                <button class="notif-btn review" onclick='dismissPnrGroup("${group.pnr}", ${JSON.stringify(group.tickets.map(t => t.ticket_id)).replace(/"/g, "&quot;")})'>✕ Dismiss</button>
                 ${group.has_different_passengers ? (group.can_auto_merge
                     ? `<button class="notif-btn merge" onclick='mergePnrGroup("${group.pnr}", false, ${JSON.stringify(group.tickets.map(t => t.ticket_id)).replace(/"/g, "&quot;")})'>📦 Merge</button>`
                     : `<button class="notif-btn merge" style="background:linear-gradient(135deg,#d97706,#f59e0b);" onclick='mergePnrGroup("${group.pnr}", true, ${JSON.stringify(group.tickets.map(t => t.ticket_id)).replace(/"/g, "&quot;")})'>⚠️ Force Merge</button>`)
@@ -4912,43 +4954,6 @@ function _renderMergePanel(panel) {
         </div>
         <div style="max-height:50vh;overflow-y:auto;">${cardsHtml}</div>
     </div>`;
-}
-
-async function _renderDuplicatePanel(panel) {
-    // Show a modern loading state inside the panel
-    panel.innerHTML = `<div class="notif-panel">
-        <div class="notif-panel-header">
-            <h3>⚠️ Duplicate Tickets</h3>
-            <button class="close-btn" onclick="_closeNotifPanel()">✕</button>
-        </div>
-        <div class="empty-notif">
-            <div class="loading" style="width:30px;height:30px;"></div>
-            <div style="font-weight:600;margin-top:0.5rem;">Scanning for duplicates...</div>
-        </div>
-    </div>`;
-
-    try {
-        // Use the paged loading logic for consistency
-        const data = await loadDuplicateTicketsPage(0);
-        duplicatePanelTickets = data.duplicates || [];
-        duplicatePanelTotalCount = Number(data.total_count || duplicatePanelTickets.length);
-        
-        // Render using the new high-end layout
-        _renderDuplicatePanelLayout(panel);
-    } catch (e) {
-        console.error(e);
-        panel.innerHTML = `<div class="notif-panel">
-            <div class="notif-panel-header">
-                <h3>⚠️ Duplicate Tickets</h3>
-                <button class="close-btn" onclick="_closeNotifPanel()">✕</button>
-            </div>
-            <div class="empty-notif">
-                <div style="font-size:2rem;">❌</div>
-                <div style="font-weight:700;">Failed to load sync</div>
-                <div style="color:var(--text-tertiary);font-size:0.8rem;">Please check your connection or try again later.</div>
-            </div>
-        </div>`;
-    }
 }
 
 function formatLocalDateTime(isoDate) {
@@ -4991,7 +4996,7 @@ async function approveDuplicate(ticketId) {
             card.style.transform = 'translateX(30px)';
             setTimeout(() => card.remove(), 300);
         }
-        await loadNotifications();
+        await loadNotifications({ force: true });
         await loadTickets({ limit: INITIAL_TICKETS_BATCH_SIZE });
         if (_activeNotifPanel === 'duplicate') {
             _renderDuplicatePanelLayout(document.getElementById('notifPanel'));
@@ -5018,7 +5023,7 @@ async function rejectDuplicate(ticketId) {
             card.style.transform = 'translateX(30px)';
             setTimeout(() => card.remove(), 300);
         }
-        await loadNotifications();
+        await loadNotifications({ force: true });
         if (_activeNotifPanel === 'duplicate') {
             _renderDuplicatePanelLayout(document.getElementById('notifPanel'));
             if (duplicatePanelTickets.length < duplicatePanelTotalCount) {
@@ -5040,6 +5045,17 @@ function toggleDuplicateSelection(checked) {
     });
 }
 
+async function reviewDuplicates(action, ticketIds) {
+    const r = await fetch('/api/tickets/duplicates/bulk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, ticket_ids: ticketIds })
+    });
+    const data = await r.json();
+    if (!r.ok) showToast(data.error || 'Failed to update duplicates', 'error');
+    return r.ok;
+}
+
 async function approveSelectedDuplicates() {
     const ticketIds = _getSelectedDuplicateIds();
     if (ticketIds.length === 0) {
@@ -5047,16 +5063,9 @@ async function approveSelectedDuplicates() {
         return;
     }
     try {
-        for (const ticketId of ticketIds) {
-            const r = await fetch(`/api/tickets/${ticketId}/approve-duplicate`, { method: 'POST' });
-            const data = await r.json();
-            if (!r.ok) {
-                showToast(data.error || 'Failed to approve duplicates', 'error');
-                return;
-            }
-        }
+        if (!(await reviewDuplicates('approve', ticketIds))) return;
         showToast(`Approved ${ticketIds.length} duplicate ticket${ticketIds.length > 1 ? 's' : ''}`, 'success');
-        await loadNotifications();
+        await loadNotifications({ force: true });
         await loadTickets();
         if (_activeNotifPanel === 'duplicate') {
             _renderDuplicatePanel(document.getElementById('notifPanel'));
@@ -5075,122 +5084,15 @@ async function rejectSelectedDuplicates() {
     }
     if (!confirm(`Reject ${ticketIds.length} selected duplicate ticket${ticketIds.length > 1 ? 's' : ''}?`)) return;
     try {
-        for (const ticketId of ticketIds) {
-            const r = await fetch(`/api/tickets/${ticketId}/reject-duplicate`, { method: 'POST' });
-            const data = await r.json();
-            if (!r.ok) {
-                showToast(data.error || 'Failed to reject duplicates', 'error');
-                return;
-            }
-        }
+        if (!(await reviewDuplicates('reject', ticketIds))) return;
         showToast(`Rejected ${ticketIds.length} duplicate ticket${ticketIds.length > 1 ? 's' : ''}`, 'info');
-        await loadNotifications();
+        await loadNotifications({ force: true });
         if (_activeNotifPanel === 'duplicate') {
             _renderDuplicatePanel(document.getElementById('notifPanel'));
         }
     } catch (e) {
         console.error(e);
         showToast('Network error', 'error');
-    }
-}
-
-async function _renderDuplicatePanel(panel) {
-    panel.innerHTML = `<div class="notif-panel">
-        <div class="notif-panel-header">
-            <h3>⚠️ Duplicate Tickets</h3>
-            <button class="close-btn" onclick="_closeNotifPanel()">✕</button>
-        </div>
-        <div class="empty-notif">Loading duplicates...</div>
-    </div>`;
-
-    try {
-        const r = await fetch('/api/tickets/duplicates');
-        if (!r.ok) throw new Error('Failed to load');
-        const data = await r.json();
-        const dups = data.duplicates || [];
-
-        if (!dups.length) {
-            panel.innerHTML = `<div class="notif-panel">
-                <div class="notif-panel-header">
-                    <h3>⚠️ Duplicate Tickets</h3>
-                    <button class="close-btn" onclick="_closeNotifPanel()">✕</button>
-                </div>
-                <div class="empty-notif">
-                    <div style="font-size:2rem;margin-bottom:0.5rem;">✅</div>
-                    No pending duplicate tickets
-                </div>
-            </div>`;
-            return;
-        }
-
-        const cardsHtml = dups.map(dup => {
-            const orig = dup.original_ticket;
-            const dupNames = (dup.passenger_names || []).join(', ') || 'Unknown';
-            const origNames = orig ? (orig.passenger_names || []).join(', ') || 'Unknown' : '—';
-            const dupRoute = dup.route || '—';
-            const origRoute = orig ? (orig.route || '—') : '—';
-            const createdLabel = formatLocalDateTime(dup.created_at) || 'Recent';
-
-            return `<div class="notif-card" id="dup-card-${dup.id}">
-                <div class="notif-card-header">
-                    <div style="display:flex;gap:0.8rem;align-items:flex-start;">
-                        <label style="display:flex;align-items:center;margin-top:0.2rem;">
-                            <input type="checkbox" class="duplicate-review-checkbox" value="${dup.id}" checked>
-                        </label>
-                        <div>
-                            <div style="font-weight:800;font-size:0.95rem;">PNR ${dup.pnr || '—'} <span style="font-size:0.76rem;font-weight:500;color:var(--text-secondary);">· ${createdLabel}</span></div>
-                            <div style="font-size:0.78rem;color:var(--text-secondary);margin-top:0.15rem;">${dupRoute} · ${dupNames}</div>
-                        </div>
-                    </div>
-                    <span style="background:rgba(245,158,11,0.12);color:#d97706;padding:0.15rem 0.45rem;border-radius:999px;font-size:0.7rem;font-weight:700;">Suspected Duplicate</span>
-                </div>
-                ${orig ? `<div class="dup-compare">
-                    <div class="dup-side">
-                        <div class="label">Original Ticket</div>
-                        <div style="font-weight:700;">${origNames}</div>
-                        <div style="color:var(--text-secondary);font-size:0.78rem;">${origRoute}</div>
-                        <div style="color:var(--text-secondary);font-size:0.75rem;">${formatCurrency(orig.grand_total, orig.currency || 'INR')}</div>
-                    </div>
-                    <div class="vs">VS</div>
-                    <div class="dup-side">
-                        <div class="label">New (Duplicate)</div>
-                        <div style="font-weight:700;">${dupNames}</div>
-                        <div style="color:var(--text-secondary);font-size:0.78rem;">${dupRoute}</div>
-                        <div style="color:var(--text-secondary);font-size:0.75rem;">${formatCurrency(dup.grand_total, dup.currency || 'INR')}</div>
-                    </div>
-                </div>` : ''}
-                <div class="notif-card-actions">
-                    <button class="notif-btn approve" onclick="approveDuplicate('${dup.id}')">✅ Approve & Add</button>
-                    <button class="notif-btn reject" onclick="rejectDuplicate('${dup.id}')">🗑️ Reject</button>
-                </div>
-            </div>`;
-        }).join('');
-
-        panel.innerHTML = `<div class="notif-panel">
-            <div class="notif-panel-header">
-                <h3>⚠️ Duplicate Tickets <span style="font-size:0.8rem;font-weight:600;color:var(--text-secondary);">(${dups.length})</span></h3>
-                <button class="close-btn" onclick="_closeNotifPanel()">✕</button>
-            </div>
-            <div style="display:flex;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;align-items:center;margin-bottom:0.85rem;padding:0.85rem 1rem;border-radius:12px;border:1px solid var(--border);background:var(--bg-main);">
-                <div style="font-size:0.84rem;color:var(--text-secondary);font-weight:600;">Select duplicate tickets to approve into the dashboard or reject.</div>
-                <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
-                    <button class="btn-action secondary" onclick="toggleDuplicateSelection(true)">Select All</button>
-                    <button class="btn-action secondary" onclick="toggleDuplicateSelection(false)">Clear</button>
-                    <button class="btn-action secondary" style="border-color:rgba(239,68,68,0.35);color:#dc2626;" onclick="rejectSelectedDuplicates()">Reject Selected</button>
-                    <button class="btn-action primary" onclick="approveSelectedDuplicates()">Approve Selected</button>
-                </div>
-            </div>
-            <div style="max-height:50vh;overflow-y:auto;">${cardsHtml}</div>
-        </div>`;
-    } catch (e) {
-        console.error(e);
-        panel.innerHTML = `<div class="notif-panel">
-            <div class="notif-panel-header">
-                <h3>⚠️ Duplicate Tickets</h3>
-                <button class="close-btn" onclick="_closeNotifPanel()">✕</button>
-            </div>
-            <div class="empty-notif">Failed to load duplicates</div>
-        </div>`;
     }
 }
 
@@ -5254,7 +5156,7 @@ function _renderDuplicateCardsHtmlV2(dups) {
                 <div class="dup-summary-main">
                     <div class="dup-pnr-box">${dupPnr}</div>
                     <div class="dup-route-box">${dupRoute}</div>
-                    <div class="dup-pax-box">${dupNames}</div>
+                    <div class="dup-pax-box">${(dup.differences || []).length ? `<span style="color:#b45309;font-weight:800;">Different ${dup.differences.join(', ')} · </span>` : ''}${dupNames}</div>
                     <div class="dup-total-box">${dupTotal}</div>
                 </div>
                 <div class="dup-actions-minimal" onclick="event.stopPropagation()" style="display:flex; gap:0.4rem; align-items:center;">
@@ -5358,11 +5260,8 @@ function _updateDuplicatePanelMeta() {
 }
 
 async function loadDuplicateTicketsPage(offset = 0) {
-    const params = new URLSearchParams({
-        limit: String(DUPLICATES_BATCH_SIZE),
-        offset: String(offset)
-    });
-    const r = await fetch(`/api/tickets/duplicates?${params.toString()}`);
+    // The list is light, so it arrives whole in one request.
+    const r = await fetch(`/api/tickets/duplicates?offset=${offset}`);
     if (!r.ok) throw new Error('Failed to load duplicates');
     return r.json();
 }
@@ -5449,67 +5348,6 @@ async function _renderDuplicatePanel(panel) {
     }
 }
 
-function openPnrGroupDetail(group) {
-    const compareFields = [
-        ['airline', 'Airline'],
-        ['route', 'Route'],
-        ['flight_numbers', 'Flight Numbers'],
-        ['departure_airport', 'Departure Airport'],
-        ['arrival_airport', 'Arrival Airport'],
-        ['departure_datetime', 'Departure Time'],
-        ['arrival_datetime', 'Arrival Time']
-    ];
-
-    const discrepancyKeys = new Set(Object.keys(group.discrepancies || {}));
-    const fieldSummaryHtml = compareFields.map(([key, label]) => {
-        const mismatched = discrepancyKeys.has(key);
-        return `<div style="padding:0.75rem;border-radius:12px;border:1px solid ${mismatched ? 'rgba(245,158,11,0.3)' : 'rgba(16,185,129,0.25)'};background:${mismatched ? 'rgba(245,158,11,0.06)' : 'rgba(16,185,129,0.06)'};">
-            <div style="font-size:0.76rem;color:var(--text-secondary);text-transform:uppercase;font-weight:700;">${label}</div>
-            <div style="margin-top:0.3rem;font-weight:700;color:${mismatched ? '#d97706' : '#059669'};">${mismatched ? 'Mismatch detected' : 'All tickets match'}</div>
-        </div>`;
-    }).join('');
-
-    const ticketsHtml = (group.tickets || []).map(ticket => {
-        const rows = compareFields.map(([key, label]) => {
-            const mismatched = discrepancyKeys.has(key);
-            return `<tr>
-                <td style="padding:0.45rem 0.5rem;font-size:0.82rem;color:var(--text-secondary);">${label}</td>
-                <td style="padding:0.45rem 0.5rem;font-size:0.82rem;font-weight:600;color:${mismatched ? '#d97706' : 'var(--text-primary)'};">${ticket[key] || '—'}</td>
-            </tr>`;
-        }).join('');
-        return `<div style="padding:1rem;border:1px solid var(--border);border-radius:14px;background:var(--bg-main);">
-            <div style="display:flex;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;align-items:flex-start;">
-                <div>
-                    <div style="font-weight:800;">${(ticket.passenger_names || []).join(', ') || 'Passenger'}</div>
-                    <div style="font-size:0.76rem;color:var(--text-secondary);margin-top:0.2rem;">${(ticket.system_ticket_numbers || []).join(', ') || 'No system ID'} | Ticket ${ticket.ticket_id}</div>
-                </div>
-                ${ticket.booking_group_id ? '<span style="background:rgba(37,99,235,0.12);color:var(--primary);padding:0.2rem 0.55rem;border-radius:999px;font-size:0.72rem;font-weight:700;">Already linked</span>' : ''}
-            </div>
-            <table style="width:100%;margin-top:0.85rem;border-collapse:collapse;">${rows}</table>
-        </div>`;
-    }).join('');
-
-    const warningHtml = group.can_auto_merge
-        ? '<div style="padding:0.85rem 1rem;border-radius:12px;background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.2);color:#059669;font-weight:700;">All compared booking fields match. This group can be merged safely.</div>'
-        : group.has_different_passengers
-            ? '<div style="padding:0.85rem 1rem;border-radius:12px;background:rgba(245,158,11,0.08);border:1px solid rgba(245,158,11,0.25);color:#b45309;font-weight:700;">Discrepancies were detected. Review carefully before forcing a merge.</div>'
-            : '<div style="padding:0.85rem 1rem;border-radius:12px;background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.25);color:#b91c1c;font-weight:700;">These tickets appear to belong to the same passenger after ignoring title prefixes and letter case, so they should not be merged.</div>';
-
-    const html = `<h3 style="margin-top:0;">PNR ${group.pnr}</h3>
-        ${warningHtml}
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0.75rem;margin-top:1rem;">${fieldSummaryHtml}</div>
-        <div style="display:grid;gap:0.85rem;max-height:45vh;overflow:auto;margin-top:1rem;">${ticketsHtml}</div>
-        <div style="display:flex;justify-content:flex-end;gap:0.75rem;margin-top:1.25rem;">
-            <button class="btn-action secondary" onclick="_closeModal()">Close</button>
-            ${group.has_different_passengers
-                ? (group.can_auto_merge
-                    ? `<button class="btn-action primary" onclick='mergePnrGroup("${group.pnr}", false, ${JSON.stringify(group.tickets.map(t => t.ticket_id)).replace(/"/g, '&quot;')})'>Merge Booking</button>`
-                    : `<button class="btn-action primary" style="background:linear-gradient(135deg,#d97706,#f59e0b);" onclick='mergePnrGroup("${group.pnr}", true, ${JSON.stringify(group.tickets.map(t => t.ticket_id)).replace(/"/g, '&quot;')})'>Merge Anyway</button>`)
-                : ''}
-        </div>`;
-    _createModalOverlay(html);
-}
-
 async function mergePnrGroup(pnr, forceMerge, ticketIds) {
     try {
         const r = await fetch(`/api/tickets/pnr-groups/${encodeURIComponent(pnr)}/merge`, {
@@ -5525,7 +5363,7 @@ async function mergePnrGroup(pnr, forceMerge, ticketIds) {
         showToast(result.message || 'Booking merged', 'success');
         _closeModal();
         _closeNotifPanel();
-        await loadNotifications();
+        await loadNotifications({ force: true });
         await loadTickets();
     } catch (e) {
         console.error(e);
@@ -5536,6 +5374,24 @@ async function mergePnrGroup(pnr, forceMerge, ticketIds) {
 function mergeSelectedPnrTickets(pnr, forceMerge, fallbackTicketIds) {
     const ticketIds = _getSelectedPnrReviewTicketIds(pnr);
     mergePnrGroup(pnr, forceMerge, ticketIds.length ? ticketIds : (fallbackTicketIds || []));
+}
+
+async function dismissPnrGroup(pnr, ticketIds) {
+    try {
+        const r = await fetch(`/api/tickets/pnr-groups/${encodeURIComponent(pnr)}/dismiss`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ticket_ids: ticketIds })
+        });
+        const result = await r.json();
+        if (!r.ok) { showToast(result.error || 'Dismiss failed', 'error'); return; }
+        showToast(result.message, 'info');
+        await loadNotifications({ force: true });
+        if (_activeNotifPanel === 'merge') _renderMergePanel(document.getElementById('notifPanel'));
+    } catch (e) {
+        console.error(e);
+        showToast('Dismiss failed', 'error');
+    }
 }
 
 async function deleteSelectedPnrTickets(pnr) {
@@ -5559,7 +5415,7 @@ async function deleteSelectedPnrTickets(pnr) {
         showToast(result.message || 'Selected tickets deleted', 'success');
         _closeModal();
         _closeNotifPanel();
-        await loadNotifications();
+        await loadNotifications({ force: true });
         await loadTickets();
     } catch (e) {
         console.error(e);
@@ -5602,7 +5458,7 @@ function openPnrGroupDetail(group) {
             <div style="display:flex;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;align-items:flex-start;">
                 <div style="display:flex;gap:0.8rem;align-items:flex-start;">
                     <label style="display:flex;align-items:center;margin-top:0.15rem;">
-                        <input type="checkbox" class="pnr-review-checkbox" data-pnr="${group.pnr}" value="${ticket.ticket_id}" checked>
+                        <input type="checkbox" class="pnr-review-checkbox" data-pnr="${group.pnr}" value="${ticket.ticket_id}">
                     </label>
                     <div>
                         <div style="font-weight:800;">${(ticket.passenger_names || []).join(', ') || 'Passenger'}</div>
@@ -5625,7 +5481,7 @@ function openPnrGroupDetail(group) {
         ${warningHtml}
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:0.75rem;margin-top:1rem;">${fieldSummaryHtml}</div>
         <div style="display:flex;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;align-items:center;margin-top:1rem;padding:0.85rem 1rem;border-radius:12px;border:1px solid var(--border);background:var(--bg-main);">
-            <div style="font-size:0.84rem;color:var(--text-secondary);font-weight:600;">Select the tickets you want to merge or delete from this PNR group.</div>
+            <div style="font-size:0.84rem;color:var(--text-secondary);font-weight:600;">Tick the tickets to delete or merge. Merging with none ticked merges them all.</div>
             <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
                 <button class="btn-action secondary" onclick="togglePnrReviewSelection('${group.pnr}', true)">Select All</button>
                 <button class="btn-action secondary" onclick="togglePnrReviewSelection('${group.pnr}', false)">Clear</button>
