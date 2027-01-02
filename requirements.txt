@@ -20,3 +20,4 @@ gevent
 simple-websocket
 openpyxl
 python-docx
+google-api-python-client

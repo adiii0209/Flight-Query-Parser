@@ -164,7 +164,7 @@ app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
     "pool_pre_ping": True,
     "pool_recycle": 300,
     "pool_size": 5,
-    "max_overflow": 10,
+    "max_overflow": 25,  # one worker now serves what two did (2 x 15 connections)
     "pool_timeout": 30
 }
 app.config["SECRET_KEY"] = os.getenv("SECRET_KEY", "your-secret-key-change-in-production")
@@ -392,6 +392,11 @@ from hr import hr_bp
 app.register_blueprint(hr_bp)
 from project_routes import projects_bp
 app.register_blueprint(projects_bp)
+import ticket_mail
+ticket_mail.register(app)  # Gmail ticket inbox; does nothing without GMAIL_REFRESH_TOKEN
+# elevate.timetours.in and reviews.timetours.in are served from this process too.
+from sites import SiteRouter
+app.wsgi_app = SiteRouter(app.wsgi_app)
 
 @app.teardown_appcontext
 def shutdown_session(exception=None):

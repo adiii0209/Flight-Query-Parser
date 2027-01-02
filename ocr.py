@@ -35,13 +35,17 @@ ocr_bp = Blueprint("ocr", __name__)
 # OPTIONAL DEPENDENCIES (all fail gracefully with a clear log message)
 # ══════════════════════════════════════════════════════════════════════════════
 
-# passporteye — MRZ reading
-try:
-    from passporteye import read_mrz as _pe_read_mrz
-    MRZ_SUPPORTED = True
-except ImportError as _e:
-    MRZ_SUPPORTED = False
-    logger.critical("passporteye not installed → pip install passporteye (%s)", _e)
+# passporteye — MRZ reading. It pulls in scipy and scikit-learn (about 100 MB of RAM),
+# so it is imported on the first passport scan instead of at startup.
+def _load_read_mrz():
+    if not OCR_SUPPORTED:  # passporteye reads the MRZ with Tesseract
+        return None
+    try:
+        from passporteye import read_mrz
+        return read_mrz
+    except ImportError as exc:
+        logger.critical("passporteye not installed → pip install passporteye (%s)", exc)
+        return None
 
 # Pillow — image preprocessing
 try:
@@ -417,8 +421,9 @@ def preprocess_variants(image_path: str, dbg: DebugCollector) -> list[str]:
 # MRZ PARSING (original image + all preprocessed variants)
 # ══════════════════════════════════════════════════════════════════════════════
 def parse_mrz(image_path: str, dbg: DebugCollector) -> Optional[dict]:
-    if not MRZ_SUPPORTED:
-        dbg.warn("passporteye not installed — MRZ parsing unavailable")
+    read_mrz = _load_read_mrz()
+    if read_mrz is None:
+        dbg.warn("passporteye or Tesseract not installed — MRZ parsing unavailable")
         return None
 
     extra = preprocess_variants(image_path, dbg)
@@ -428,7 +433,7 @@ def parse_mrz(image_path: str, dbg: DebugCollector) -> Optional[dict]:
         for label, path in attempts:
             dbg.step(f"MRZ attempt → variant: {label}")
             try:
-                mrz = _pe_read_mrz(path)
+                mrz = read_mrz(path)
                 if not mrz:
                     dbg.step(f"  ✗ no MRZ in {label}")
                     continue
@@ -659,6 +664,8 @@ def extract_passport():
     )
     dbg = DebugCollector(enabled=debug_on)
     dbg.step("Request received")
+    if not OCR_SUPPORTED:
+        return jsonify({"error": "Passport scanning is not available on this server. Please enter the details manually."}), 503
 
     # ── 1. Validate upload ───────────────────────────────────────────────────
     if "passport" not in request.files:
