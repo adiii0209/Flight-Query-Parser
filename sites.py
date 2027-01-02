@@ -20,7 +20,7 @@ def _reviews():
 
 SITES = {
     "offers": (_offers, "OFFERS_HOSTS", "elevate.timetours.in"),
-    "reviews": (_reviews, "REVIEWS_HOSTS", "reviews.timetours.in"),
+    "reviews": (_reviews, "REVIEWS_HOSTS", "reviews.timetours.in,r.timetours.in"),
 }
 
 
