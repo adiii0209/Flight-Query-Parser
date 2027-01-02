@@ -9,6 +9,7 @@ Instead of polling every N seconds, events are processed immediately:
 
 import asyncio
 import json
+import threading
 import traceback
 from datetime import datetime, timezone
 
@@ -28,6 +29,10 @@ from .gmail_client import (
 
 # Track active retry tasks so they can be cancelled on shutdown
 _active_tasks: set = set()
+
+# Gmail often sends several alerts for one email. Scanning one at a time lets the later
+# scans see that the email is already handled, instead of creating the ticket again.
+_inbox_lock = threading.Lock()
 
 
 async def process_event_now(event_id: int, message_id: str, history_id: str = None,
@@ -104,8 +109,8 @@ def _do_gmail_processing(event_id: int, history_id: str = None) -> bool:
     History-based fetching is only used for startup recovery gap detection.
     """
     try:
-        result = process_inbox_now(event_id=event_id)
-        return result
+        with _inbox_lock:
+            return process_inbox_now(event_id=event_id)
     except Exception as e:
         print(f"❌ [PROCESSOR] Gmail processing error: {e}", flush=True)
         raise
